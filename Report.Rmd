@@ -220,6 +220,10 @@ classified as Landed. Only `r sum(df$level_band == "Unknown")` strata
 records could not be assigned a floor level, so the large majority of
 strata records were successfully classified.
 
+```{r stop-after-step3, include=FALSE}
+knitr::knit_exit()
+```
+
 ### Step 4: Q1 dataset (regression, one row per transaction)
 
 ```{r q1}
