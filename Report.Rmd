@@ -470,6 +470,6 @@ write.csv(summary_tbl, "stage2_summary.csv", row.names = FALSE)
 
 ## Regression (Q1)
 
-## Clustering (Q2)
+## Classification (Q2)
 
 # Conclusion
