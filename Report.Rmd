@@ -18,10 +18,11 @@ editor_options:
 ---
 
 ```{r setup, include=FALSE}
-#install.packages(c("rmarkdown", "knitr", "dplyr", "stringr", "lubridate", "tidyr", "janitor", "ggplot2", "ggrepel"))
+#install.packages(c("rmarkdown", "knitr", "dplyr", "stringr", "lubridate", "tidyr", "janitor", "ggplot2", "ggrepel", "tidymodels", "embed", "glmnet", "rpart", "rpart.plot"))
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
 library(dplyr); library(stringr); library(lubridate)
 library(tidyr); library(janitor); library(ggplot2); library(knitr) ; library(ggrepel)
+library(tidymodels); library(embed); library(rpart.plot)
 ```
 
 ```{css, echo=FALSE}
@@ -501,5 +502,225 @@ write.csv(summary_tbl, "stage2_summary.csv", row.names = FALSE)
 ## Regression (Q1)
 
 ## Classification (Q2)
+
+### Step 1: Leakage-Free 80/20 Split and Target Construction
+
+```{r q2-split}
+set.seed(42)
+q2_split <- initial_split(q2, prop = 0.8, strata = property_type)
+q2_train_raw <- training(q2_split)
+q2_test_raw  <- testing(q2_split)
+
+# Compute local (district, property_type) median on TRAINING data only
+train_medians <- q2_train_raw %>%
+  group_by(district, property_type) %>%
+  summarise(group_median = median(price_per_sqm), .groups = "drop")
+
+# Apply training medians to both splits, create target, and drop price_per_sqm
+make_target <- function(data, medians) {
+  data %>%
+    left_join(medians, by = c("district", "property_type")) %>%
+    mutate(
+      valuation_class = factor(
+        if_else(price_per_sqm > group_median, "Above", "Below"),
+        levels = c("Above", "Below")
+      )
+    ) %>%
+    select(-price_per_sqm, -group_median)
+}
+
+q2_train <- make_target(q2_train_raw, train_medians)
+q2_test  <- make_target(q2_test_raw, train_medians)
+
+stopifnot(!anyNA(q2_train$valuation_class), !anyNA(q2_test$valuation_class))
+
+bind_rows(
+  q2_train %>% count(valuation_class) %>% mutate(Split = "Train (80%)", Pct = round(100 * n / sum(n), 1)),
+  q2_test  %>% count(valuation_class) %>% mutate(Split = "Test (20%)",  Pct = round(100 * n / sum(n), 1))
+) %>%
+  select(Split, valuation_class, n, Pct) %>%
+  kable(caption = "Class distribution across Train and Test splits")
+```
+
+### Step 2: Preprocessing Recipes (Target Encoding & Scaling)
+
+```{r q2-recipes}
+# Logistic Regression: target-encode high-cardinality location, dummy-encode factors, Z-score scale numerics
+rec_glm <- recipe(valuation_class ~ ., data = q2_train) %>%
+  step_novel(all_nominal_predictors()) %>%
+  step_other(mukim, scheme_name, threshold = 0.001) %>%
+  step_lencode_glm(mukim, scheme_name, outcome = vars(valuation_class)) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+
+# Decision Tree: target-encode high-cardinality location only (no scaling or dummy encoding needed)
+rec_tree <- recipe(valuation_class ~ ., data = q2_train) %>%
+  step_novel(all_nominal_predictors()) %>%
+  step_other(mukim, scheme_name, threshold = 0.001) %>%
+  step_lencode_glm(mukim, scheme_name, outcome = vars(valuation_class))
+```
+
+### Step 3: 5-Fold Cross-Validation and Model Training
+
+```{r q2-train, cache=TRUE}
+set.seed(42)
+q2_folds <- vfold_cv(q2_train, v = 5, strata = valuation_class)
+
+# 1. Regularized Logistic Regression (glmnet)
+spec_glm <- logistic_reg(penalty = tune(), mixture = 0) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+
+wf_glm <- workflow() %>%
+  add_recipe(rec_glm) %>%
+  add_model(spec_glm)
+
+grid_glm <- grid_regular(penalty(range = c(-4, -1)), levels = 8)
+
+res_glm <- tune_grid(
+  wf_glm,
+  resamples = q2_folds,
+  grid = grid_glm,
+  metrics = metric_set(roc_auc, accuracy, f_meas)
+)
+
+best_glm <- select_best(res_glm, metric = "roc_auc")
+fit_glm  <- finalize_workflow(wf_glm, best_glm) %>% fit(data = q2_train)
+
+# 2. Decision Tree (rpart)
+spec_tree <- decision_tree(
+  cost_complexity = tune(),
+  tree_depth = tune()
+) %>%
+  set_engine("rpart") %>%
+  set_mode("classification")
+
+wf_tree <- workflow() %>%
+  add_recipe(rec_tree) %>%
+  add_model(spec_tree)
+
+grid_tree <- grid_regular(
+  cost_complexity(range = c(-4, -2)),
+  tree_depth(range = c(4L, 10L)),
+  levels = c(4, 3)
+)
+
+res_tree <- tune_grid(
+  wf_tree,
+  resamples = q2_folds,
+  grid = grid_tree,
+  metrics = metric_set(roc_auc, accuracy, f_meas)
+)
+
+best_tree <- select_best(res_tree, metric = "roc_auc")
+fit_tree  <- finalize_workflow(wf_tree, best_tree) %>% fit(data = q2_train)
+
+kable(best_glm, caption = "Best Logistic Regression hyperparameters (5-fold CV)")
+kable(best_tree, caption = "Best Decision Tree hyperparameters (5-fold CV)")
+```
+
+### Step 4: Test-Set Evaluation and Model Comparison
+
+```{r q2-eval}
+eval_model <- function(fitted_wf, test_data, model_name) {
+  preds <- bind_cols(
+    test_data %>% select(valuation_class),
+    predict(fitted_wf, test_data, type = "class"),
+    predict(fitted_wf, test_data, type = "prob")
+  )
+  cls_metrics <- metric_set(accuracy, f_meas, recall, specificity, precision)(
+    preds, truth = valuation_class, estimate = .pred_class
+  )
+  auc_metric <- roc_auc(preds, truth = valuation_class, .pred_Above)
+  list(
+    preds = preds %>% mutate(Model = model_name),
+    metrics = bind_rows(cls_metrics, auc_metric) %>%
+      mutate(Model = model_name) %>%
+      select(Model, Metric = .metric, Estimate = .estimate)
+  )
+}
+
+eval_glm  <- eval_model(fit_glm,  q2_test, "Logistic Regression")
+eval_tree <- eval_model(fit_tree, q2_test, "Decision Tree")
+
+comparison_tbl <- bind_rows(eval_glm$metrics, eval_tree$metrics) %>%
+  pivot_wider(names_from = Model, values_from = Estimate) %>%
+  mutate(Metric = recode(Metric,
+    accuracy    = "Accuracy",
+    f_meas      = "F1-Score",
+    recall      = "Recall (Sensitivity)",
+    specificity = "Specificity",
+    precision   = "Precision",
+    roc_auc     = "ROC-AUC"
+  ))
+
+kable(comparison_tbl, digits = 4, caption = "Test-set performance comparison: Logistic Regression vs. Decision Tree")
+```
+
+```{r q2-cm, fig.height=4, fig.width=8}
+cm_df <- bind_rows(
+  as.data.frame(conf_mat(eval_glm$preds,  truth = valuation_class, estimate = .pred_class)$table) %>%
+    mutate(Model = "Logistic Regression"),
+  as.data.frame(conf_mat(eval_tree$preds, truth = valuation_class, estimate = .pred_class)$table) %>%
+    mutate(Model = "Decision Tree")
+)
+
+ggplot(cm_df, aes(x = Truth, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = scales::comma(Freq)), size = 4.5, fontface = "bold", color = "#1A1A1A") +
+  facet_wrap(~ Model) +
+  scale_fill_gradient(low = "#EEF3F8", high = "#2C5E8A") +
+  labs(
+    title = "Confusion Matrices on Unseen 20% Test Set",
+    x = "Actual Valuation Class",
+    y = "Predicted Valuation Class",
+    fill = "Count"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", color = "#263445"),
+    strip.text = element_text(face = "bold", size = 11),
+    panel.grid = element_blank()
+  )
+```
+
+### Step 5: Model Interpretability
+
+```{r q2-glm-imp, fig.height=4.5, fig.width=8}
+glm_coefs <- tidy(fit_glm) %>%
+  filter(term != "(Intercept)") %>%
+  mutate(abs_est = abs(estimate)) %>%
+  slice_max(abs_est, n = 12)
+
+ggplot(glm_coefs, aes(x = reorder(term, abs_est), y = abs_est)) +
+  geom_col(fill = "#2C5E8A", width = 0.7) +
+  coord_flip() +
+  labs(
+    title = "Top 12 Predictors in Regularized Logistic Regression",
+    subtitle = "Ranked by absolute standardised coefficient magnitude",
+    x = NULL,
+    y = "|Standardised Coefficient|"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", color = "#263445"),
+    plot.subtitle = element_text(size = 9.5, color = "grey40"),
+    axis.title.x = element_text(face = "bold"),
+    plot.title.position = "plot"
+  )
+```
+
+```{r q2-tree-plot, fig.height=5.5, fig.width=9}
+rpart.plot(
+  extract_fit_engine(fit_tree),
+  type = 4,
+  extra = 104,
+  under = TRUE,
+  tweak = 1.05,
+  fallen.leaves = TRUE,
+  main = "Tuned Decision Tree for Selangor Property Market Valuation"
+)
+```
 
 # Conclusion
