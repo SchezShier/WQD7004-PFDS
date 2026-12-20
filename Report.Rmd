@@ -24,6 +24,15 @@ library(dplyr); library(stringr); library(lubridate)
 library(tidyr); library(janitor); library(ggplot2); library(knitr) ; library(ggrepel)
 ```
 
+```{css, echo=FALSE}
+p, li {
+  text-align: justify;
+}
+#TOC li {
+  text-align: left;
+}
+```
+
 # Introduction
 
 Selangor is one of Malaysia's most populated states and an important
@@ -175,14 +184,14 @@ ggplot(count(df, level_band),
    theme_minimal() +
    theme(
      plot.title = element_text(
-       face = "bold",
+       face = "bold"
      ),
      plot.subtitle = element_text(
        size = 10,
        color = "grey40"
      ),
      axis.title.x = element_text(
-       face = "bold",
+       face = "bold"
      ),
      plot.title.position = "plot"
    )
