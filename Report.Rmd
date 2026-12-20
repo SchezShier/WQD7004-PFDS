@@ -157,7 +157,7 @@ df <- df %>%
                         levels = c("Landed", "Ground", "1-5", "6-10", "11+", "Unknown"))
   ) %>% select(-lvl, -floor_no)
 
-
+write.csv(df, "stage2_step3.csv", row.names = FALSE)
 ```
 
 ```{r level-plot, fig.height=4.5, fig.width=8}
