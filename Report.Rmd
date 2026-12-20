@@ -54,18 +54,24 @@ area, unit level, transaction date, and transaction price.
 1.  **Regression:** Can property transaction prices in Selangor be
     accurately predicted using property type, district, size, unit
     level, and tenure?
-2.  **Clustering:** Which districts in Selangor represent high-activity
-    property hotspots characterized by high transaction volume and rapid
-    price growth?
+2.  **Classification:** Can we classify whether a residential property
+    transaction in Selangor is priced above or below the local market
+    median price per square meter for its district and housing type?
 
 ## Objectives
 
 1.  To explore the cleaned data of Selangor property transaction data
     (2021-2026) to identify market trends.
-2.  To develop a Linear Regression model to predict property transaction
+2.  To develop a Linear Regression Model to predict property transaction
     prices using relevant features.
-3.  To identify potential real estate hotspots across Selangor districts
-    via K-Means Clustering.
+3.  To develop a Classification Model to identify whether a residential
+    property transaction in Selangor is priced above or below the local
+    market median price per square meter for its district and housing
+    type?
+4.  To analyze and compare different Classification Model performance
+    for classifying a residential property transaction prices in
+    Selangor using metrics such as F1 Score, Confusion Matrix, Accuracy,
+    Recall and Specificity.
 
 # Data Description
 
@@ -345,6 +351,7 @@ q2 <- df %>%
 
 stopifnot(!anyNA(q2))
 dim(q2)
+write.csv(q2, "q2_classification.csv", row.names = FALSE)
 
 q2_summary <- tibble(
   Column  = names(q2),
@@ -403,46 +410,65 @@ ggplot(q2_counts, aes(x = district, y = property_type, fill = log10(n + 1))) +
   )
 ```
 
-**What I did:** Starting from the Step 3 dataset (`df`), I engineered
-Q2-specific features (`price_per_sqm`, `is_strata`, and
+**What I did:** Starting from the Step 3 dataset (`df`), I transformed
+the datasets for Q2-specific features (`price_per_sqm`, `is_strata`, and
 `built_up_ratio`), removed 1 obvious `floor_area` typo
-(`built_up_ratio > 5`), and filtered out 6 sparse
-`(district, property_type)` groups with fewer than 30 transactions
-(51 rows total). Unused factor levels across all factor columns were
-dropped, and redundant or noisy columns (`unit_level`, `txn_date`,
-`month`, `road_name`, `land_area`, `floor_area`, `price`, and
-`log_price`) were removed, leaving 10 predictors plus the temporary
-`price_per_sqm` column with zero missing values.
+(`built_up_ratio > 5`). Since strata has no `land_area` so strata
+property type will be set to 1. This makes sense, since we can assume
+that strata floor area is equivalent to its land area.
+
+By grouping the dataset by `(district, property_type)`, 6 sparse
+`(district, property_type)` groups with fewer than 30 transactions (51
+rows total) can be filtered out. Unused factor levels across all factor
+columns were dropped, and redundant or noisy columns (`unit_level`,
+`txn_date`, `month`, `road_name`, `land_area`, `floor_area`, `price`,
+and `log_price`) were removed, leaving 10 predictors plus the temporary
+`price_per_sqm` column with zero missing values. Note that
+`price_per_sqm` is just a temporary value, used for evaluating whether
+or not a property is considered above or lower than the median price of
+`(district, property_type)` classification. Prior to training the
+`price_per_sqm` will be dropped to avoid data leakage.
 
 **Why:**
 
 - *Relative local benchmark:* Benchmarking each transaction against its
   own `(district, property_type)` median forces the classifiers to learn
   what drives **local market premiums** rather than simply separating
-  wealthy districts from rural ones.
+  wealthy districts from rural ones. This `(district, property_type)`
+  median is used instead of the overall median of all properties, since
+  houses in high end areas may conflate the what is considered premium
+  and what is considered cheap.
 - *Minimum group size (`n >= 30`):* As shown in the heatmap, 6
   `(district, property_type)` segments have fewer than 30 transactions
   (e.g., 1 Flat in Sabak Bernam), which would produce unstable medians.
-  Removing them drops only 0.04% of the data.
+  Removing them drops only 0.04% of the data. Actually, we can also
+  consider `(district, property_type, mukim)` , but this will drop more
+  data, and we believe for this study, generalizing market valuation by
+  `district` and `property_type` grouping is sufficient for the
+  classification task.
 - *Strata `built_up_ratio = 1`:* For strata properties, `land_area`
   represents the parcel (built-up) area itself, so setting
-  `built_up_ratio = 1` alongside the `is_strata` indicator reflects
-  100% built-up parcel coverage and avoids missing values in Logistic
-  Regression.
+  `built_up_ratio = 1` alongside the `is_strata` indicator reflects 100%
+  built-up parcel coverage and avoids missing values in Logistic
+  Regression (i.e. to remove `NA`). Initial datasets show that for
+  strata category, the floor area is `NA`. For training purpose, we
+  exchange the `NA` with a numerical `built_up_ratio` of 1.
 - *Leakage-free target construction:* `price_per_sqm` is retained here
   **only** so that the binary target (`Above` vs. `Below` local median)
   can be computed strictly on the **80% training split** during
   Modelling and then dropped before fitting Logistic Regression and
   Decision Tree.
 - *Data types & scaling:* Summarising each feature's data type and range
-  guides modelling preprocessing — Logistic Regression requires
+  guides modelling preprocessing, Logistic Regression requires
   standardising numeric features (`log_land_area`, `built_up_ratio`,
   `year`, and target-encoded `mukim` / `scheme_name`), whereas Decision
-  Tree is scale-invariant.
+  Tree is scale-invariant. The reason for why target-encoded
+  `mukim / scheme_name` is neccessary will be explained during the
+  modelling part.
 
 **Result:** The Q2 dataset contains
-**`r format(nrow(q2), big.mark = ",")` complete transactions** (0 missing
-values) and **`r ncol(q2)` columns** across
+**`r format(nrow(q2), big.mark = ",")` complete transactions** (0
+missing values) and **`r ncol(q2)` columns** across
 **`r n_distinct(paste(q2$district, q2$property_type))` valid
 `(district, property_type)` segments**, ready for leak-free train/test
 splitting and classification modelling.
