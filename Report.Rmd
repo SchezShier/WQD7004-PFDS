@@ -846,16 +846,4 @@ ggplot(glm_coefs, aes(x = reorder(term, abs_est), y = abs_est)) +
   )
 ```
 
-```{r q2-tree-plot, fig.height=5.5, fig.width=9}
-rpart.plot(
-  extract_fit_engine(fit_tree),
-  type = 4,
-  extra = 104,
-  under = TRUE,
-  tweak = 1.05,
-  fallen.leaves = TRUE,
-  main = "Tuned Decision Tree for Selangor Property Market Valuation"
-)
-```
-
 # Conclusion
