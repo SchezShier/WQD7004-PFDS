@@ -334,6 +334,11 @@ approximately symmetric distribution centered around a median of **RM
 ### Step 5: Q2 dataset (classification, one row per transaction)
 
 ```{r q2}
+
+# create is_strata, price_per_sqm, and built_up_ratio
+# filter those rows with weird built_up_ratio
+# filter out rows with less 30 rows
+
 q2 <- df %>%
   mutate(
     price_per_sqm  = price / land_area,
@@ -413,12 +418,13 @@ ggplot(q2_counts, aes(x = district, y = property_type, fill = log10(n + 1))) +
 
 **What I did:** Starting from the Step 3 dataset (`df`), I transformed
 the datasets for Q2-specific features (`price_per_sqm`, `is_strata`, and
-`built_up_ratio`), removed 1 obvious `floor_area` typo
-(`built_up_ratio > 5`). Since strata has no `land_area` so strata
-property type will be set to 1. This makes sense, since we can assume
-that strata floor area is equivalent to its land area.
+`built_up_ratio`). These are 3 new features added into the original
+`df`, with `built_up_ratio` 1 obvious `floor_area` typo
+(`built_up_ratio > 5`) is removed. Since strata has no `land_area` so
+strata property type will be set to `1`. This makes sense, since we can
+assume that strata floor area is equivalent to its land area.
 
-By grouping the dataset by `(district, property_type)`, 6 sparse
+By grouping the datasets by `(district, property_type)`, 6 sparse
 `(district, property_type)` groups with fewer than 30 transactions (51
 rows total) can be filtered out. Unused factor levels across all factor
 columns were dropped, and redundant or noisy columns (`unit_level`,
@@ -426,8 +432,8 @@ columns were dropped, and redundant or noisy columns (`unit_level`,
 and `log_price`) were removed, leaving 10 predictors plus the temporary
 `price_per_sqm` column with zero missing values. Note that
 `price_per_sqm` is just a temporary value, used for evaluating whether
-or not a property is considered above or lower than the median price of
-`(district, property_type)` classification. Prior to training the
+or not a property is considered **above or lower** than the median price
+of `(district, property_type)` classification. Prior to training the
 `price_per_sqm` will be dropped to avoid data leakage.
 
 **Why:**
@@ -441,12 +447,13 @@ or not a property is considered above or lower than the median price of
   and what is considered cheap.
 - *Minimum group size (`n >= 30`):* As shown in the heatmap, 6
   `(district, property_type)` segments have fewer than 30 transactions
-  (e.g., 1 Flat in Sabak Bernam), which would produce unstable medians.
-  Removing them drops only 0.04% of the data. Actually, we can also
-  consider `(district, property_type, mukim)` , but this will drop more
-  data, and we believe for this study, generalizing market valuation by
-  `district` and `property_type` grouping is sufficient for the
-  classification task.
+  (e.g., 1 Flat in Sabak Bernam), which would produce unstable medians
+  due to low amount of records in that category. Removing them drops
+  only 0.04% of the original data. Actually, we can also consider
+  `(district, property_type, mukim)` , but this will drop more data, and
+  we believe for this study, generalizing market valuation by `district`
+  and `property_type` grouping is sufficient for the classification
+  task.
 - *Strata `built_up_ratio = 1`:* For strata properties, `land_area`
   represents the parcel (built-up) area itself, so setting
   `built_up_ratio = 1` alongside the `is_strata` indicator reflects 100%
@@ -542,6 +549,31 @@ bind_rows(
   kable(caption = "Class distribution across Train and Test splits")
 ```
 
+**What i did:** From the transformed datasets of q2, i split the
+datasets into training/test, with ratio of 80/20, stratify by
+`property_type`. Then i compute the `(district, property_type)` median
+on training data then add target on the `q2_train` and `q2_test`. A
+summary table is computed below to see the distribution of target in
+training and testing datasets.
+
+**Why:**
+
+1.  The stratification is made on the `property_type` so that both the
+    training and testing datasets split have equal percentage of each
+    `property_type` in the training and in the testing set.
+2.  The computed `(district, property_type)` is the group median for
+    that combination and is used to classify whether the row is
+    considered `above or lower` to construct the `valuation_class`
+3.  The `valuation_class` is the target or label used for the
+    classification modelling later (i.e. the model will predict this
+    target from the training set)
+4.  Identifying the distribution of target is important, to see if there
+    is any class imbalance. If there is a class imbalance, then maybe
+    need to apply SMOTE or other oversampling/undersampling technique as
+    to not introduce bias during training.
+5.  Based on the class distribution across Train and Test splits, the
+    percentage of each class distribution is balanced.
+
 ### Step 2: Preprocessing Recipes (Target Encoding & Scaling)
 
 ```{r q2-recipes}
@@ -561,23 +593,54 @@ rec_tree <- recipe(valuation_class ~ ., data = q2_train) %>%
   step_lencode_glm(mukim, scheme_name, outcome = vars(valuation_class))
 ```
 
+**What I did:**
+
+Create a `recipe` which is essentially a blueprint that defines the
+steps for cross-validation of each training fold. The steps include
+methods to datasets don't introduce overfitting or crash due to new
+feature value not found in
+
+**Why:**
+
+1.  `step_novel()` , ensures that if new nominal predictor is found in
+    test set, it will simply be labeled as `new` instead of crashing the
+    programme
+2.  `step_other()` , ensures that for unique `mukim` / `scheme_name`
+    that has less that 0.1% will be grouped as `other` so that the
+    target encoding will be fast and smaller.
+3.  `step_lencode_glm()` ensures that text-type `mukim` and
+    `scheme_name` is converted into numeric location scores, each
+    category log-odds of being **above or low**
+4.  `step_dummy()` converts remaining categorical columns into `0/1`
+    dummy column since logistic regression only takes numbers
+5.  `step_zv()` drops any columns that is constant across all training
+    rows
+6.  `step_normalize()` is a z-score scaling using train's mean and
+    standard deviation so that `glmnet` treats all predictors fairly
+    despite large initial scales.
+
 ### Step 3: 5-Fold Cross-Validation and Model Training
 
-```{r q2-train, cache=TRUE}
+```{r q2-train-lr, cache=TRUE}
+
+# Logistic Regression
 set.seed(42)
 q2_folds <- vfold_cv(q2_train, v = 5, strata = valuation_class)
 
-# 1. Regularized Logistic Regression (glmnet)
+# Regularized Logistic Regression (glmnet)
 spec_glm <- logistic_reg(penalty = tune(), mixture = 0) %>%
   set_engine("glmnet") %>%
   set_mode("classification")
 
+# Set workflow
 wf_glm <- workflow() %>%
   add_recipe(rec_glm) %>%
   add_model(spec_glm)
 
+# Set Grid
 grid_glm <- grid_regular(penalty(range = c(-4, -1)), levels = 8)
 
+# Run 5-fold CV across all 8 penalty values
 res_glm <- tune_grid(
   wf_glm,
   resamples = q2_folds,
@@ -585,10 +648,39 @@ res_glm <- tune_grid(
   metrics = metric_set(roc_auc, accuracy, f_meas)
 )
 
+
 best_glm <- select_best(res_glm, metric = "roc_auc")
 fit_glm  <- finalize_workflow(wf_glm, best_glm) %>% fit(data = q2_train)
 
-# 2. Decision Tree (rpart)
+```
+
+**What i did**: I split the training data `(q2_train)` into 5 stratified
+cross-validation folds `(q2_folds)`, combined the Logistic Regression
+preprocessing recipe `(rec_glm)` with a Ridge-regularized Logistic
+Regression model `(glmnet, mixture = 0)`, and tested 8 candidate penalty
+values ranging from `10^-4` to `10^-1` across all 5 folds. Finally, I
+selected the penalty value with the highest average 5-fold CV `roc_auc`
+and refitted the final Logistic Regression model `(fit_glm)` on the full
+q2_train dataset.
+
+**Why**:
+
+1.  Evaluates each candidate penalty across 5 balanced
+    training/validation splits so hyperparameter tuning is reliable (5
+    folds).
+2.  Shrinks overly large coefficients smoothly to prevent overfitting
+    without dropping predictors, as tuning will try to find the right
+    balance between underfitting and overfitting.
+3.  Workflow is simply so that `rec_glm` is refitted only inside each
+    training fold and consistent.
+4.  Use `roc_auc` to measure overall class seperation across all
+    probabilities thresholds, so that once the best `penalty` is chosen,
+    refitting on 100% `q2_train` gives the final model the maximum
+    amount of data before test evaluation
+
+```{r q2-train-dt, cache=TRUE}
+# Decision Tree
+
 spec_tree <- decision_tree(
   cost_complexity = tune(),
   tree_depth = tune()
@@ -616,6 +708,27 @@ res_tree <- tune_grid(
 best_tree <- select_best(res_tree, metric = "roc_auc")
 fit_tree  <- finalize_workflow(wf_tree, best_tree) %>% fit(data = q2_train)
 
+```
+
+**What i did**: I paired the Decision Tree preprocessing recipe
+`(rec_tree)` with an `rpart` classification tree `(spec_tree)` inside a
+`tidymodels` workflow `(wf_tree)`. Using the same 5 stratified
+cross-validation folds `(q2_folds)`, I tuned 12 combinations of
+cost_complexity `(10^-4 to 10^-2)` and tree_depth `(4 to 10)`, selected
+the best combination by average `CV` `roc_auc`, and refitted the final
+tree `(fit_tree)` on the full `q2_train` dataset.
+
+**Why**:
+
+1.  Need to tune `cost_complexity` and `tree_depth` so that model does
+    not memorize noise
+2.  Reusing the exact same 5 folds and selection metric as Logistic
+    Regression ensures a fair, apples-to-apples comparison without
+    peeking at the 20% test set
+3.  worklflow is also used so that the encoding done will be relearned
+    inside each training fold to prevent data leakage.
+
+```{r q2-display-best}
 kable(best_glm, caption = "Best Logistic Regression hyperparameters (5-fold CV)")
 kable(best_tree, caption = "Best Decision Tree hyperparameters (5-fold CV)")
 ```
@@ -684,6 +797,28 @@ ggplot(cm_df, aes(x = Truth, y = Prediction, fill = Freq)) +
     panel.grid = element_blank()
   )
 ```
+
+**What i did**: Both models are evaluated using the metrics of
+`accuracy`, `F1-score`, `recall` , `specificity`, `precision` and
+`roc-auc`
+
+**Why**:
+
+1.  Accuracy is to check the ratio of how much `TRUE ABOVE` and
+    `TRUE BELOW` is succesfully captured across all classifications made
+2.  Recall is to check how much row is successfully classified as
+    `TRUE ABOVE` out of all that `ABOVE` that should actually be
+    captured, whereas Specifity is the mirror, which is about ratio of
+    how much `TRUE BELOW` should actually be captured out of all that
+    are needed to be captured.
+3.  F1 Score evaluate how good the model is in classifiying whether a
+    transaction is `ABOVE` and how good it is at not classifying
+    `FALSE ABOVE` or `FALSE BELOW`.
+4.  Precision is about the ratio of how much out of all that is actually
+    classified as `ABOVE` is actually `ABOVE`
+5.   ROC-AUC measures how well the model catches `TRUE ABOVE` properties
+    while avoiding `FALSE ABOVE` mistakes across all possible
+    probability.
 
 ### Step 5: Model Interpretability
 
